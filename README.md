@@ -11,10 +11,10 @@ npm ci
 npm run dev
 ```
 
-Open the local address printed by Vite. Choose a PDF or open the sample, click a supported line of text, and start typing. Leaving the text field applies the change. Use **Download PDF** to save a copy.
+Open the local address printed by Vite. Choose a PDF or open the sample, then click a supported line or paragraph to edit it in place. Leaving the text field applies the change. Use **Download PDF** to save a copy. To try paragraph editing in the sample, click the paragraph that starts with “The quotation covers”.
 
 ## Editing support
 
-The editor groups compatible text fragments on the same line. It checks that the replacement fits and uses the original font and size before saving. It can display Arabic and scanned pages, but editing Arabic text and text in scans is outside the current scope.
+The editor groups compatible text fragments into lines and paragraphs. When saving, it checks that each change fits within the original space and preserves its font, size, and color. A change that crosses formatting boundaries may need to be made in separate edits. The editor can display Arabic and scanned pages. Editing Arabic text and text in scans is outside the current scope.
 
 Build the production bundle with `npm run build`.
