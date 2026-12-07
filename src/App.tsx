@@ -15,7 +15,8 @@ const messages: Record<Issue, string> = {
   signed: 'الملف موقّع رقميًا، والتعديل عليه متوقف.',
   protected: 'الملف محمي، والتعديل عليه متوقف.',
   'unsupported-text': 'تركيب النص ده محتاج طريقة تحرير مختلفة.',
-  'unsupported-input': 'اكتب نصًا مدعومًا يناسب العنصر. تحرير الحروف العربية لسه قيد الاختبار.',
+  'unsupported-input': 'النص فيه حروف أو علامات المحرّر ما بيدعمهاش في العنصر ده.',
+  'arabic-font': 'ترميز الخط المضمّن أو أشكال الحروف المتاحة فيه ما تسمحش بحفظ التعديل ده بنفس الخط.',
   font: 'الخط الأصلي ما قدرش يرسم كل الحروف الجديدة. جرّب كتابة مختلفة.',
   formatting: 'التعديل ده بيعدّي بين أكتر من تنسيق. عدّل كل جزء من النص لوحده عشان تحافظ على الخطوط الأصلية.',
   overflow: 'النص الجديد مش هيساع في مكانه بنفس الحجم. جرّب نصًا أقصر.',
@@ -298,7 +299,7 @@ export function App() {
                   };
                   const editorProps = {
                     ref: (element: HTMLInputElement | HTMLTextAreaElement | null) => { inlineInput.current = element; },
-                    dir: 'ltr',
+                    dir: item.rtl ? 'rtl' : 'ltr',
                     'aria-label': label,
                     'aria-invalid': Boolean(error),
                     'aria-describedby': error ? 'editor-status' : undefined,
