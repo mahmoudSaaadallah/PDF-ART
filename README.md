@@ -15,6 +15,8 @@ Open the local address printed by Vite. Choose a PDF or open the sample, then cl
 
 ## Editing support
 
-The editor groups compatible text fragments into lines and paragraphs. When saving, it checks that each change fits within the original space and preserves its font, size, and color. A change that crosses formatting boundaries may need to be made in separate edits. The editor can display Arabic and scanned pages. Editing Arabic text and text in scans is outside the current scope.
+The editor groups compatible text fragments into lines and paragraphs. When saving, it checks that each change fits within the original space and preserves its font, size, and color. A change that crosses formatting boundaries may need to be made in separate edits.
+
+Arabic lines and paragraphs can be edited in place from right to left when the original embedded font provides the contextual glyphs needed for the replacement. For example, change “شركة النور” to “النور شركة” in the sample. Support is limited to compatible PDF text streams and words without vowel marks. Scanned pages can be viewed.
 
 Build the production bundle with `npm run build`.

@@ -1,5 +1,6 @@
 import type { WrappedPdfiumModule } from '@embedpdf/pdfium';
-import { preserveOriginalContent } from './pdf-text-stream.js';
+import { arabicLetter, normalizeArabic, shapeArabic, supportsArabic, visualArabic } from './pdf-arabic.js';
+import { preserveOriginalContent, readFontGlyphs } from './pdf-text-stream.js';
 
 export type Pdfium = WrappedPdfiumModule & {
   pdfium: {
@@ -18,6 +19,7 @@ type TextObject = {
   font: string;
   family: string;
   fontSize: number;
+  rawSize: number;
   fontWeight: number;
   italic: boolean;
   color: string;
@@ -33,7 +35,7 @@ type TextGroup = { first: TextObject; last: TextObject; text: string; bounds: Bo
 type StyledRun = { group: TextGroup; start: number; end: number };
 type TextLine = TextGroup & { runs: StyledRun[] };
 type TextBlock = { lines: TextLine[]; text: string; bounds: Bounds };
-type LineEdit = { line: TextGroup; text: string; area: Bounds };
+type LineEdit = { line: TextGroup; text: string; area: Bounds; shift?: number };
 export type TextTarget = Pick<TextObject,
   'index' | 'text' | 'font' | 'family' | 'fontSize' | 'fontWeight' | 'italic' | 'color' | 'rtl' | 'editable'> & {
   rect: PageRect;
@@ -50,7 +52,7 @@ export type PagePreview = {
 
 export type PdfIssue =
   | 'open' | 'password' | 'page' | 'memory' | 'signed' | 'protected'
-  | 'unsupported-text' | 'unsupported-input' | 'font' | 'formatting' | 'overflow' | 'fidelity' | 'save';
+  | 'unsupported-text' | 'unsupported-input' | 'arabic-font' | 'font' | 'formatting' | 'overflow' | 'fidelity' | 'save';
 
 export class PdfError extends Error {
   constructor(readonly issue: PdfIssue) {
@@ -61,7 +63,8 @@ export class PdfError extends Error {
 const textType = 1;
 const bitmapBgra = 4;
 const renderFlags = 0x01 | 0x10; // Show annotations and request RGBA byte order.
-const rtlText = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/u;
+const rtlText = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/u;
+const letter = /\p{Letter}/u;
 const supportedInput = /^[\p{Script=Latin}\p{Number}\p{Punctuation}\p{Symbol} ]+$/u;
 const iconFont = /pictos|pictogram|dingbats?|wingdings?|webdings?|font[ -]?awesome|material (?:icons?|symbols)|^symbol$/iu;
 const decorativeGlyph = /^(?:\p{Co}|[•‣◦▪▫●○■□✓✔])+$/u;
@@ -108,7 +111,7 @@ export class PdfDocument {
   preview(pageIndex: number, width: number): PagePreview {
     return this.withPage(pageIndex, page => {
       const image = this.render(page, width);
-      const targets = groupTextBlocks(this.readTextObjects(page)).map(block => {
+      const targets = this.readBlocks(page, this.readTextObjects(page)).map(block => {
         const item = block.lines[0]!.first;
         return {
           index: item.index,
@@ -134,11 +137,14 @@ export class PdfDocument {
     const restriction = this.editRestriction;
     if (restriction) throw new PdfError(restriction);
     const values = replacement.replace(/\r\n?/gu, '\n').split('\n');
-    if (!replacement.trim() || values.some(line => line && !supportedInput.test(line)) ||
+    const normalize = target.rtl ? normalizeArabic : normalizeText;
+    const lines = values.map(normalize);
+    const supported = target.rtl ? supportsArabic : (line: string) => supportedInput.test(line);
+    if (!replacement.trim() || lines.some(line => line && !supported(line)) ||
         (target.lineCount === 1 && values.length > 1)) {
       throw new PdfError('unsupported-input');
     }
-    const normalized = values.map(normalizeText).join('\n').trimEnd();
+    const normalized = lines.join('\n').trimEnd();
     const bytes = this.api.pdfium.HEAPU8.slice(this.source, this.source + this.sourceLength);
     if (normalized === target.text) return bytes;
     const candidate = PdfDocument.open(this.api, bytes);
@@ -150,19 +156,21 @@ export class PdfDocument {
   }
 
   private async editDocument(source: Uint8Array<ArrayBuffer>, pageIndex: number, target: TextTarget, replacement: string) {
+    const glyphs = target.rtl ? await readFontGlyphs(source, target.font).catch(() => undefined) : undefined;
+    if (target.rtl && !glyphs) throw new PdfError('arabic-font');
     const { generated, before, edits, sourceAreas } = this.withPage(pageIndex, page => {
       const objects = this.readTextObjects(page);
-      const block = groupTextBlocks(objects).find(item => item.lines[0]!.first.index === target.index);
+      const block = this.readBlocks(page, objects).find(item => item.lines[0]!.first.index === target.index);
       if (!block || block.text !== target.text || !block.lines[0]!.first.editable) {
         throw new PdfError('unsupported-text');
       }
       const before = this.render(page, 1000);
-      const edits = this.layoutBlock(page, block, replacement);
+      const edits = this.layoutBlock(page, block, replacement, glyphs);
       if (!edits.length) throw new PdfError('unsupported-input');
       const charactersByFont = new Map<number, Set<string>>();
       for (const edit of edits) {
         const original = edit.line.first;
-        if (original.embedded && edit.text) {
+        if (!glyphs && original.embedded && edit.text) {
           // Verify characters against text painted with this exact embedded font.
           let characters = charactersByFont.get(original.fontHandle);
           if (!characters) {
@@ -173,18 +181,25 @@ export class PdfDocument {
           if ([...edit.text].some(character => !characters.has(character))) throw new PdfError('font');
         }
         const object = this.api.FPDFPage_GetObject(page, original.index);
-        this.setText(object, edit.text || ' ');
-        if (edit.text && !fits(edit.area, this.objectBounds(object))) throw new PdfError('overflow');
+        if (glyphs && original.font !== target.font) throw new PdfError('formatting');
+        this.setText(object, edit.text || ' ', glyphs);
+        if (edit.text) {
+          const next = this.objectBounds(object);
+          if (glyphs) edit.shift = edit.area.right - next.right;
+          if (!fits(edit.area, shiftBounds(next, edit.shift ?? 0))) throw new PdfError('overflow');
+        }
       }
       if (!this.api.FPDFPage_GenerateContent(page)) throw new PdfError('save');
       const sourceAreas = edits.map(edit => expandRect(this.deviceRect(page, before.width, before.height, edit.area), 5));
       return { generated: this.save(), before, edits, sourceAreas };
     });
 
-    const replacements = edits.map(({ line, text }) => ({
+    const replacements = edits.map(({ line, text, shift }) => ({
       firstOrdinal: line.first.ordinal,
       lastOrdinal: line.last.ordinal,
       clear: !text,
+      adjustment: shift === undefined ? undefined : -1000 * shift / (line.first.matrix.a * line.first.rawSize),
+      visualText: target.rtl ? visualArabic(text) : undefined,
     }));
     const output = await preserveOriginalContent(source, generated, replacements).catch(() => undefined);
     if (!output) throw new PdfError('fidelity');
@@ -193,10 +208,14 @@ export class PdfDocument {
       if (reopened.pageCount !== this.pageCount) throw new PdfError('fidelity');
       reopened.withPage(pageIndex, exportedPage => {
         const saved = reopened.readTextObjects(exportedPage);
-        for (const { line, text, area } of edits) {
+        for (const { line, text, area, shift } of edits) {
           const original = line.first;
-          const match = saved.find(item => item.font === original.font && sameMatrix(original.matrix, item.matrix));
-          if (text ? (!match || normalizeText(match.text) !== text || !fits(area, match.bounds) ||
+          const matrix = { ...original.matrix, x: original.matrix.x + (shift ?? 0) };
+          const match = saved.find(item => item.font === original.font && sameMatrix(matrix, item.matrix));
+          const savedText = match && (glyphs
+            ? reopened.withTextPage(exportedPage, textPage => reopened.readBoundedText(textPage, match.bounds))
+            : normalizeText(match.text));
+          if (text ? (!match || savedText !== text || !fits(area, match.bounds) ||
               Math.abs(match.fontSize - original.fontSize) > precision || match.color !== original.color) : match) {
             throw new PdfError('fidelity');
           }
@@ -231,7 +250,16 @@ export class PdfDocument {
     }
   }
 
-  private setText(object: number, text: string): void {
+  private setText(object: number, text: string, glyphs?: Map<string, number>): void {
+    if (glyphs) {
+      const codes = shapeArabic(text, glyphs);
+      if (!codes) throw new PdfError('arabic-font');
+      this.withBuffer(codes.length * 4, buffer => {
+        this.api.pdfium.HEAP32.set(codes, buffer / 4);
+        if (!this.api.FPDFText_SetCharcodes(object, buffer, codes.length)) throw new PdfError('arabic-font');
+      });
+      return;
+    }
     const bytes = (text.length + 1) * 2;
     this.withBuffer(bytes, buffer => {
       this.api.pdfium.stringToUTF16(text, buffer, bytes);
@@ -249,7 +277,7 @@ export class PdfDocument {
     });
   }
 
-  private fitsLine(page: number, line: TextGroup, value: string): boolean {
+  private fitsLine(page: number, line: TextGroup, value: string, glyphs?: Map<string, number>): boolean {
     if (!value || value === line.text) return true;
     return this.withBuffer(24, matrix => {
       const original = this.api.FPDFPage_GetObject(page, line.first.index);
@@ -261,20 +289,21 @@ export class PdfDocument {
         if (!this.api.FPDFPageObj_GetMatrix(original, matrix) || !this.api.FPDFPageObj_SetMatrix(scratch, matrix)) {
           throw new PdfError('fidelity');
         }
-        this.setText(scratch, value);
-        return fits(line.bounds, this.objectBounds(scratch));
+        this.setText(scratch, value, glyphs);
+        const bounds = this.objectBounds(scratch);
+        return fits(line.bounds, glyphs ? shiftBounds(bounds, line.bounds.right - bounds.right) : bounds);
       } finally {
         this.api.FPDFPageObj_Destroy(scratch);
       }
     });
   }
 
-  private layoutBlock(page: number, block: TextBlock, replacement: string): LineEdit[] {
+  private layoutBlock(page: number, block: TextBlock, replacement: string, glyphs?: Map<string, number>): LineEdit[] {
     let values = replacement.split('\n');
     if (values.length > block.lines.length) throw new PdfError('overflow');
     const editsForValues = () => block.lines.flatMap((line, index) => planLineEdits(line, values[index] ?? ''));
     const edits = editsForValues();
-    if (edits.some(edit => !this.fitsLine(page, edit.line, edit.text))) {
+    if (edits.some(edit => !this.fitsLine(page, edit.line, edit.text, glyphs))) {
       const sameStyle = block.lines.every(line => line.runs.length === 1 &&
         sameTextStyle(block.lines[0]!.first, line.first));
       if (block.lines.length < 2 || !sameStyle || values.some(value => !value)) throw new PdfError('overflow');
@@ -287,7 +316,7 @@ export class PdfDocument {
         let high = words.length;
         while (low <= high) {
           const middle = Math.floor((low + high) / 2);
-          if (this.fitsLine(page, line, words.slice(start, middle).join(' '))) low = middle + 1;
+          if (this.fitsLine(page, line, words.slice(start, middle).join(' '), glyphs)) low = middle + 1;
           else high = middle - 1;
         }
         if (high === start) throw new PdfError('overflow');
@@ -298,6 +327,31 @@ export class PdfDocument {
       return editsForValues();
     }
     return edits;
+  }
+
+  private withTextPage<T>(page: number, use: (textPage: number) => T): T {
+    const textPage = this.api.FPDFText_LoadPage(page);
+    try {
+      return use(textPage);
+    } finally {
+      if (textPage) this.api.FPDFText_ClosePage(textPage);
+    }
+  }
+
+  private readBlocks(page: number, objects: TextObject[]): TextBlock[] {
+    if (!objects.some(item => item.rtl)) return groupTextBlocks(objects, () => '');
+    return this.withTextPage(page, textPage => groupTextBlocks(objects, bounds => this.readBoundedText(textPage, bounds)));
+  }
+
+  private readBoundedText(textPage: number, { left, top, right, bottom }: Bounds): string {
+    if (!textPage) return '';
+    const args = [textPage, left - precision, top + precision, right + precision, bottom - precision] as const;
+    const length = this.api.FPDFText_GetBoundedText(...args, 0, 0);
+    if (!length) return '';
+    return this.withBuffer((length + 1) * 2, buffer => {
+      this.api.FPDFText_GetBoundedText(...args, buffer, length + 1);
+      return normalizeArabic(this.api.pdfium.UTF16ToString(buffer, length * 2));
+    });
   }
 
   private readTextObjects(page: number): TextObject[] {
@@ -352,14 +406,15 @@ export class PdfDocument {
           const rtl = rtlText.test(text);
           const renderMode = this.api.FPDFTextObj_GetTextRenderMode(object);
           const graphic = iconFont.test(family || font) || decorativeGlyph.test(text.trim());
-          const editable = !rtl && !graphic && Boolean(font) && a > 0 && d > 0 && Math.abs(b) < precision &&
+          const embedded = this.api.FPDFFont_GetIsEmbedded(fontHandle) === 1;
+          const editable = (!rtl || (embedded && supportsArabic(normalizeArabic(text)))) &&
+            !graphic && Boolean(font) && a > 0 && d > 0 && Math.abs(b) < precision &&
             Math.abs(c) < precision && right > left && top > bottom && renderMode === 0;
           if (renderMode === 3) continue; // Invisible OCR layer.
           const mark = this.api.FPDFPageObj_GetMarkedContentID(object);
           objects.push({
             index, ordinal: textOrdinal, text, font, family,
-            fontSize: rawSize * Math.hypot(c, d), fontWeight, italic, color,
-            embedded: this.api.FPDFFont_GetIsEmbedded(fontHandle) === 1,
+            rawSize, fontSize: rawSize * Math.hypot(c, d), fontWeight, italic, color, embedded,
             fontHandle, paragraph: mark < 0 ? undefined : paragraphs.get(mark) ?? -mark - 2,
             bounds: { left, bottom, right, top }, matrix: { a, b, c, d, x, y }, rtl, editable,
           });
@@ -467,11 +522,11 @@ export class PdfDocument {
   }
 }
 
-function groupTextObjects(objects: TextObject[]): TextGroup[] {
+function groupTextObjects(objects: TextObject[], readArabic: (bounds: Bounds) => string): TextGroup[] {
   const groups: TextGroup[] = [];
   for (const object of objects) {
     const current = groups.at(-1);
-    if (!current || !continuesText(current.last, object)) {
+    if (!current || !continuesText(current, object)) {
       groups.push({ first: object, last: object, text: object.text, bounds: { ...object.bounds } });
       continue;
     }
@@ -480,19 +535,27 @@ function groupTextObjects(objects: TextObject[]): TextGroup[] {
       current.text += ' ';
     }
     current.text += object.text;
+    if (object.rtl && !current.first.rtl) current.first = { ...current.first, rtl: true };
     current.last = object;
     current.bounds.left = Math.min(current.bounds.left, object.bounds.left);
     current.bounds.bottom = Math.min(current.bounds.bottom, object.bounds.bottom);
     current.bounds.right = Math.max(current.bounds.right, object.bounds.right);
     current.bounds.top = Math.max(current.bounds.top, object.bounds.top);
   }
-  for (const group of groups) group.text = normalizeText(group.text);
+  for (const group of groups) {
+    if (!group.first.rtl || !arabicLetter.test(group.text)) {
+      group.text = normalizeText(group.text);
+      continue;
+    }
+    group.text = readArabic(group.bounds) || normalizeArabic(group.text);
+    if (!supportsArabic(group.text)) group.first = { ...group.first, editable: false };
+  }
   return groups;
 }
 
-function groupTextBlocks(objects: TextObject[]): TextBlock[] {
+function groupTextBlocks(objects: TextObject[], readArabic: (bounds: Bounds) => string): TextBlock[] {
   const blocks: TextBlock[] = [];
-  for (const line of groupStyledLines(groupTextObjects(objects))) {
+  for (const line of groupStyledLines(groupTextObjects(objects, readArabic))) {
     const block = blocks.at(-1);
     if (!block || !continuesParagraph(block, line)) {
       blocks.push({ lines: [line], text: line.text, bounds: { ...line.bounds } });
@@ -516,7 +579,7 @@ function groupStyledLines(groups: TextGroup[]): TextLine[] {
     const to = group.first;
     const size = Math.min(from?.fontSize ?? to.fontSize, to.fontSize);
     const gap = group.bounds.left - (line?.bounds.right ?? group.bounds.left);
-    if (!line || !from?.editable || !to.editable || !from.paragraph || from.paragraph < 0 ||
+    if (!line || !from?.editable || !to.editable || line.first.rtl || to.rtl || !from.paragraph || from.paragraph < 0 ||
         from.paragraph !== to.paragraph || to.index - from.index !== to.ordinal - from.ordinal ||
         Math.abs(from.matrix.y - to.matrix.y) > size * 0.16 || to.matrix.x <= from.matrix.x ||
         gap < -size * 0.3 || gap > size * 0.65) {
@@ -573,7 +636,7 @@ function continuesParagraph(block: TextBlock, line: TextLine): boolean {
   const from = previous.first;
   const to = line.first;
   const structured = (to.paragraph ?? 0) > 0;
-  if (!from.editable || !to.editable || (!structured && !sameTextStyle(from, to)) ||
+  if (!from.editable || !to.editable || from.rtl !== to.rtl || ((from.rtl || !structured) && !sameTextStyle(from, to)) ||
       from.paragraph !== to.paragraph ||
       to.index - previous.last.index !== to.ordinal - previous.last.ordinal) return false;
 
@@ -581,7 +644,8 @@ function continuesParagraph(block: TextBlock, line: TextLine): boolean {
   const baselineGap = from.matrix.y - to.matrix.y;
   if (baselineGap < size * 0.9 || baselineGap > size * 2.1) return false;
   const tagged = to.paragraph !== undefined;
-  if (Math.abs(from.matrix.x - to.matrix.x) > size * (tagged ? 1.5 : 0.55)) return false;
+  const alignmentGap = from.rtl ? previous.bounds.right - line.bounds.right : from.matrix.x - to.matrix.x;
+  if (Math.abs(alignmentGap) > size * (tagged ? 1.5 : 0.55)) return false;
   if (block.lines[1]) {
     const firstGap = block.lines[0]!.first.matrix.y - block.lines[1].first.matrix.y;
     if (Math.abs(firstGap - baselineGap) > size * 0.24) return false;
@@ -597,13 +661,21 @@ function sameTextStyle(previous: TextObject, next: TextObject): boolean {
     Math.abs(previous.matrix.a - next.matrix.a) <= Math.max(0.002, next.matrix.a * 0.02);
 }
 
-function continuesText(previous: TextObject, next: TextObject): boolean {
+function continuesText(group: TextGroup, next: TextObject): boolean {
+  const previous = group.last;
   if (!sameTextStyle(previous, next) || previous.paragraph !== next.paragraph) return false;
+  if (group.first.rtl !== next.rtl && letter.test(group.text) && letter.test(next.text)) return false;
   const between = next.index - previous.index;
-  const gap = next.bounds.left - previous.bounds.right;
-  return between === next.ordinal - previous.ordinal && next.matrix.x > previous.matrix.x &&
+  const leftward = next.matrix.x < previous.matrix.x;
+  const gap = leftward ? previous.bounds.left - next.bounds.right : next.bounds.left - previous.bounds.right;
+  return between === next.ordinal - previous.ordinal && (next.matrix.x > previous.matrix.x ||
+    (leftward && (group.first.rtl || next.rtl))) &&
     Math.abs(previous.matrix.y - next.matrix.y) <= Math.max(0.5, next.fontSize * 0.13) &&
     gap >= -next.fontSize * 0.3 && gap <= next.fontSize * 0.62;
+}
+
+function shiftBounds(bounds: Bounds, shift: number): Bounds {
+  return { ...bounds, left: bounds.left + shift, right: bounds.right + shift };
 }
 
 function normalizeText(value: string): string {

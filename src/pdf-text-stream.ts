@@ -9,10 +9,68 @@ type ClassicPdf = {
 };
 type PageRef = { page: number; contents: number; generation: number };
 type ContentStream = { offset: number; length: number; lengthOffset: number; lengthDigits: number; compressed: boolean; ascii85: boolean };
-export type TextReplacement = { firstOrdinal: number; lastOrdinal: number; clear: boolean };
+export type TextReplacement = {
+  firstOrdinal: number;
+  lastOrdinal: number;
+  clear: boolean;
+  adjustment?: number;
+  visualText?: string;
+};
 
 const decoder = new TextDecoder('iso-8859-1');
 const encoder = new TextEncoder();
+
+export async function readFontGlyphs(bytes: Uint8Array<ArrayBuffer>, name: string): Promise<Map<string, number> | undefined> {
+  const pdf = parseClassicPdf(bytes);
+  if (!pdf) return;
+  let reference: string | undefined;
+  for (const entry of pdf.entries.values()) {
+    const font = pdf.text.slice(entry.offset, entry.nextOffset);
+    if (!/\/Subtype\s*\/Type0\b/u.test(font) || !/\/Encoding\s*\/Identity-H\b/u.test(font)) continue;
+    const base = /\/BaseFont\s*\/([^\s<>()[\]/%]+)/u.exec(font)?.[1]?.replace(/#([\da-f]{2})/giu,
+      (_, byte: string) => String.fromCharCode(parseInt(byte, 16)));
+    if (base !== name) continue;
+    const unicode = /\/ToUnicode\s+(\d+\s+\d+)\s+R\b/u.exec(font)?.[1];
+    if (!unicode || (reference && reference !== unicode)) return;
+    reference = unicode;
+  }
+  if (!reference) return;
+  const [contents = 0, generation = -1] = reference.split(/\s+/u).map(Number);
+  const stream = getContentStream(pdf, { contents, generation });
+  if (!stream) return;
+  return readUnicodeMap(decoder.decode(await streamBytes(pdf, stream)));
+}
+
+function readUnicodeMap(cmap: string): Map<string, number> | undefined {
+  const glyphs = new Map<string, number>();
+  const add = (code: number, hex: string) => {
+    if (hex.length % 4) return;
+    const text = hex.replace(/[\da-f]{4}/giu, unit => String.fromCharCode(parseInt(unit, 16)));
+    if (!glyphs.has(text)) glyphs.set(text, code);
+  };
+  for (const section of cmap.matchAll(/begin(bfchar|bfrange)\s+([\s\S]*?)end\1\b/gu)) {
+    if (section[1] === 'bfchar') {
+      for (const pair of section[2]!.matchAll(/<([\da-f]{4})>\s*<([\da-f]+)>/giu)) {
+        add(parseInt(pair[1]!, 16), pair[2]!);
+      }
+      continue;
+    }
+    for (const range of section[2]!.matchAll(/<([\da-f]{4})>\s*<([\da-f]{4})>\s*(?:<([\da-f]+)>|\[([^\]]*)\])/giu)) {
+      const first = parseInt(range[1]!, 16);
+      const last = parseInt(range[2]!, 16);
+      if (range[4] !== undefined) {
+        const values = [...range[4].matchAll(/<([\da-f]+)>/giu)];
+        if (values.length !== last - first + 1) continue;
+        values.forEach((value, index) => add(first + index, value[1]!));
+      } else if (range[3]?.length === 4) {
+        const base = parseInt(range[3], 16);
+        if (base + last - first > 0xffff) continue;
+        for (let code = first; code <= last; code++) add(code, (base + code - first).toString(16).padStart(4, '0'));
+      }
+    }
+  }
+  return glyphs.size ? glyphs : undefined;
+}
 
 // PDFium computes the glyph codes. Keep the source stream and replace only the
 // selected string operands, including any additional runs consolidated into the first one.
@@ -56,8 +114,28 @@ export async function preserveOriginalContent(
     for (let index = edit.firstOrdinal; index <= edit.lastOrdinal; index++) {
       const run = oldRuns[index]!;
       if (run.offset < cursor) return;
-      const glyphs = index === edit.firstOrdinal && !edit.clear ? newRun.value : '';
-      parts.push(before.subarray(cursor, run.offset), encoder.encode('<' + glyphs + '>'));
+      const anchor = index === edit.firstOrdinal && !edit.clear;
+      const glyphs = '<' + (anchor ? newRun.value : '') + '>';
+      const adjustment = anchor ? run.adjustment + (edit.adjustment ?? 0) : 0;
+      const operator = adjustment ? `[${adjustment.toFixed(6)} ${glyphs}] TJ` : glyphs + ' Tj';
+      const previousOperator = oldRuns[index - 1];
+      const prefix = Math.max(cursor, previousOperator ? previousOperator.offset + previousOperator.length : 0);
+      // Chromium tags individual shaped glyphs with their original characters.
+      // A span surrounding this one operand must no longer override its new text.
+      const mark = edit.visualText !== undefined && /^\s*EMC\b/u.test(decoder.decode(before.subarray(run.offset + run.length, run.offset + run.length + 40)))
+        ? /\/Span\s*<<\s*\/ActualText\s*<[\da-f\s]*>\s*>>\s*BDC\b(?![\s\S]*\b(?:BDC|BMC|EMC)\b)/iu
+          .exec(decoder.decode(before.subarray(prefix, run.offset)))
+        : undefined;
+      const actual = anchor && edit.visualText !== undefined
+        ? '/Span <</ActualText <FEFF' + [...edit.visualText].map(character =>
+          character.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '>>> BDC'
+        : undefined;
+      if (mark) {
+        parts.push(before.subarray(cursor, prefix + mark.index), encoder.encode(actual ?? '/Span BMC'),
+          before.subarray(prefix + mark.index + mark[0].length, run.offset), encoder.encode(operator));
+      } else {
+        parts.push(before.subarray(cursor, run.offset), encoder.encode(actual ? actual + '\n' + operator + '\nEMC' : operator));
+      }
       cursor = run.offset + run.length;
     }
   }
@@ -129,7 +207,7 @@ function getPageRefs(pdf: ClassicPdf): PageRef[] {
   return pages;
 }
 
-function getContentStream(pdf: ClassicPdf, page: PageRef): ContentStream | undefined {
+function getContentStream(pdf: ClassicPdf, page: Pick<PageRef, 'contents' | 'generation'>): ContentStream | undefined {
   const object = pdf.entries.get(page.contents);
   if (!object || object.generation !== page.generation) return;
   const raw = pdf.text.slice(object.offset, object.nextOffset);
@@ -152,12 +230,13 @@ function getContentStream(pdf: ClassicPdf, page: PageRef): ContentStream | undef
 }
 
 function textRuns(bytes: Uint8Array<ArrayBuffer>) {
-  return Array.from(decoder.decode(bytes).matchAll(/(<[\dA-Fa-f\s]*>|\((?:\\[\s\S]|[^\\()])*\))\s*Tj\b/gu), run => {
-    const token = run[1]!;
+  const showText = /(<[\dA-Fa-f\s]*>|\((?:\\[\s\S]|[^\\()])*\))\s*Tj\b|\[\s*(-?(?:\d+(?:\.\d*)?|\.\d+))\s*(<[\dA-Fa-f\s]*>)\s*\]\s*TJ\b/gu;
+  return Array.from(decoder.decode(bytes).matchAll(showText), run => {
+    const token = (run[1] ?? run[3])!;
     const offset = run.index;
     const hex = token[0] === '<' ? token.slice(1, -1).replace(/\s/gu, '').toUpperCase()
       : literalHex(bytes.subarray(offset + 1, offset + token.length - 1));
-    return { offset, length: token.length, value: hex.length % 2 ? hex + '0' : hex };
+    return { offset, length: run[0].length, value: hex.length % 2 ? hex + '0' : hex, adjustment: Number(run[2] ?? 0) };
   }).filter(run => run.value.length > 0);
 }
 
