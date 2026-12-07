@@ -171,6 +171,12 @@ button:disabled { opacity: .52; cursor: default; }
   outline-color: var(--danger);
 }
 
+.inline-paragraph {
+  resize: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
 .feedback {
   max-width: 650px;
   margin: 12px auto 0;

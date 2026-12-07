@@ -23,15 +23,22 @@ type TextObject = {
   color: string;
   embedded: boolean;
   fontHandle: number;
+  paragraph?: number;
   bounds: Bounds;
   matrix: Matrix;
   rtl: boolean;
   editable: boolean;
 };
 type TextGroup = { first: TextObject; last: TextObject; text: string; bounds: Bounds };
+type StyledRun = { group: TextGroup; start: number; end: number };
+type TextLine = TextGroup & { runs: StyledRun[] };
+type TextBlock = { lines: TextLine[]; text: string; bounds: Bounds };
+type LineEdit = { line: TextGroup; text: string; area: Bounds };
 export type TextTarget = Pick<TextObject,
   'index' | 'text' | 'font' | 'family' | 'fontSize' | 'fontWeight' | 'italic' | 'color' | 'rtl' | 'editable'> & {
   rect: PageRect;
+  lineCount: number;
+  lineHeight: number;
 };
 export type PagePreview = {
   width: number;
@@ -43,7 +50,7 @@ export type PagePreview = {
 
 export type PdfIssue =
   | 'open' | 'password' | 'page' | 'memory' | 'signed' | 'protected'
-  | 'unsupported-text' | 'unsupported-input' | 'font' | 'overflow' | 'fidelity' | 'save';
+  | 'unsupported-text' | 'unsupported-input' | 'font' | 'formatting' | 'overflow' | 'fidelity' | 'save';
 
 export class PdfError extends Error {
   constructor(readonly issue: PdfIssue) {
@@ -101,19 +108,24 @@ export class PdfDocument {
   preview(pageIndex: number, width: number): PagePreview {
     return this.withPage(pageIndex, page => {
       const image = this.render(page, width);
-      const targets = groupTextObjects(this.readTextObjects(page)).map(({ first: item, text, bounds }) => ({
-        index: item.index,
-        text,
-        font: item.font,
-        family: item.family,
-        fontSize: item.fontSize,
-        fontWeight: item.fontWeight,
-        italic: item.italic,
-        color: item.color,
-        rtl: item.rtl,
-        editable: item.editable,
-        rect: this.deviceRect(page, image.width, image.height, bounds),
-      }));
+      const targets = groupTextBlocks(this.readTextObjects(page)).map(block => {
+        const item = block.lines[0]!.first;
+        return {
+          index: item.index,
+          text: block.text,
+          font: item.font,
+          family: item.family,
+          fontSize: item.fontSize,
+          fontWeight: item.fontWeight,
+          italic: item.italic,
+          color: item.color,
+          rtl: item.rtl,
+          editable: item.editable,
+          lineCount: block.lines.length,
+          lineHeight: block.lines[1] ? item.matrix.y - block.lines[1].first.matrix.y : item.fontSize,
+          rect: this.deviceRect(page, image.width, image.height, block.bounds),
+        };
+      });
       return { ...image, targets };
     });
   }
@@ -121,70 +133,77 @@ export class PdfDocument {
   async replaceText(pageIndex: number, target: TextTarget, replacement: string): Promise<Uint8Array<ArrayBuffer>> {
     const restriction = this.editRestriction;
     if (restriction) throw new PdfError(restriction);
-    if (!replacement.trim() || replacement === target.text || !supportedInput.test(replacement)) {
+    const values = replacement.replace(/\r\n?/gu, '\n').split('\n');
+    if (!replacement.trim() || values.some(line => line && !supportedInput.test(line)) ||
+        (target.lineCount === 1 && values.length > 1)) {
       throw new PdfError('unsupported-input');
     }
-    replacement = normalizeText(replacement);
+    const normalized = values.map(normalizeText).join('\n').trimEnd();
     const bytes = this.api.pdfium.HEAPU8.slice(this.source, this.source + this.sourceLength);
+    if (normalized === target.text) return bytes;
     const candidate = PdfDocument.open(this.api, bytes);
     try {
-      return await candidate.editDocument(bytes, pageIndex, target, replacement);
+      return await candidate.editDocument(bytes, pageIndex, target, normalized);
     } finally {
       candidate.close();
     }
   }
 
   private async editDocument(source: Uint8Array<ArrayBuffer>, pageIndex: number, target: TextTarget, replacement: string) {
-    const { generated, before, original, sourceArea } = this.withPage(pageIndex, page => {
+    const { generated, before, edits, sourceAreas } = this.withPage(pageIndex, page => {
       const objects = this.readTextObjects(page);
-      const group = groupTextObjects(objects).find(item => item.first.index === target.index);
-      if (!group?.first.editable || group.text !== target.text) throw new PdfError('unsupported-text');
-      const original = group.first;
-
-      if (original.embedded) {
-        // Verify new characters against runs painted with this exact embedded font.
-        const verifiedCharacters = new Set(
-          objects.filter(item => item.fontHandle === original.fontHandle).flatMap(item => [...item.text]),
-        );
-        if ([...replacement].some(character => !verifiedCharacters.has(character))) {
-          throw new PdfError('font');
-        }
+      const block = groupTextBlocks(objects).find(item => item.lines[0]!.first.index === target.index);
+      if (!block || block.text !== target.text || !block.lines[0]!.first.editable) {
+        throw new PdfError('unsupported-text');
       }
-
       const before = this.render(page, 1000);
-      const sourceArea = this.deviceRect(page, before.width, before.height, group.bounds);
-      const object = this.api.FPDFPage_GetObject(page, target.index);
-      const textByteLength = (replacement.length + 1) * 2;
-      this.withBuffer(textByteLength, buffer => {
-        this.api.pdfium.stringToUTF16(replacement, buffer, textByteLength);
-        if (!this.api.FPDFText_SetText(object, buffer)) throw new PdfError('font');
-      });
-
-      const changed = this.readTextObjects(page).find(item => item.index === target.index);
-      if (!changed || normalizeText(changed.text) !== replacement) throw new PdfError('font');
-      if (!fits(group.bounds, changed.bounds)) throw new PdfError('overflow');
+      const edits = this.layoutBlock(page, block, replacement);
+      if (!edits.length) throw new PdfError('unsupported-input');
+      const charactersByFont = new Map<number, Set<string>>();
+      for (const edit of edits) {
+        const original = edit.line.first;
+        if (original.embedded && edit.text) {
+          // Verify characters against text painted with this exact embedded font.
+          let characters = charactersByFont.get(original.fontHandle);
+          if (!characters) {
+            characters = new Set(objects.filter(item => item.fontHandle === original.fontHandle)
+              .flatMap(item => [...item.text]));
+            charactersByFont.set(original.fontHandle, characters);
+          }
+          if ([...edit.text].some(character => !characters.has(character))) throw new PdfError('font');
+        }
+        const object = this.api.FPDFPage_GetObject(page, original.index);
+        this.setText(object, edit.text || ' ');
+        if (edit.text && !fits(edit.area, this.objectBounds(object))) throw new PdfError('overflow');
+      }
       if (!this.api.FPDFPage_GenerateContent(page)) throw new PdfError('save');
-
-      return { generated: this.save(), before, original: group, sourceArea };
+      const sourceAreas = edits.map(edit => expandRect(this.deviceRect(page, before.width, before.height, edit.area), 5));
+      return { generated: this.save(), before, edits, sourceAreas };
     });
 
-    const output = await preserveOriginalContent(source, generated, original.first.ordinal, original.last.ordinal)
-      .catch(() => undefined);
+    const replacements = edits.map(({ line, text }) => ({
+      firstOrdinal: line.first.ordinal,
+      lastOrdinal: line.last.ordinal,
+      clear: !text,
+    }));
+    const output = await preserveOriginalContent(source, generated, replacements).catch(() => undefined);
     if (!output) throw new PdfError('fidelity');
     const reopened = PdfDocument.open(this.api, output);
     try {
       if (reopened.pageCount !== this.pageCount) throw new PdfError('fidelity');
       reopened.withPage(pageIndex, exportedPage => {
-        const saved = reopened.readTextObjects(exportedPage).find(item => item.index === target.index);
-        if (!saved || normalizeText(saved.text) !== replacement || saved.font !== original.first.font ||
-            Math.abs(saved.fontSize - original.first.fontSize) > precision ||
-            !sameMatrix(original.first.matrix, saved.matrix) || !fits(original.bounds, saved.bounds)) {
-          throw new PdfError('fidelity');
+        const saved = reopened.readTextObjects(exportedPage);
+        for (const { line, text, area } of edits) {
+          const original = line.first;
+          const match = saved.find(item => item.font === original.font && sameMatrix(original.matrix, item.matrix));
+          if (text ? (!match || normalizeText(match.text) !== text || !fits(area, match.bounds) ||
+              Math.abs(match.fontSize - original.fontSize) > precision || match.color !== original.color) : match) {
+            throw new PdfError('fidelity');
+          }
         }
 
         const after = reopened.render(exportedPage, before.width);
-        const allowedArea = expandRect(sourceArea, 5);
-        if (!hasIsolatedPixelChange(before, after, allowedArea)) throw new PdfError('fidelity');
+        if (!hasIsolatedPixelChange(before, after, sourceAreas)) throw new PdfError('fidelity');
       });
       return output;
     } finally {
@@ -212,12 +231,82 @@ export class PdfDocument {
     }
   }
 
+  private setText(object: number, text: string): void {
+    const bytes = (text.length + 1) * 2;
+    this.withBuffer(bytes, buffer => {
+      this.api.pdfium.stringToUTF16(text, buffer, bytes);
+      if (!this.api.FPDFText_SetText(object, buffer)) throw new PdfError('font');
+    });
+  }
+
+  private objectBounds(object: number): Bounds {
+    return this.withBuffer(16, buffer => {
+      if (!this.api.FPDFPageObj_GetBounds(object, buffer, buffer + 4, buffer + 8, buffer + 12)) {
+        throw new PdfError('fidelity');
+      }
+      const [left = 0, bottom = 0, right = 0, top = 0] = this.api.pdfium.HEAPF32.subarray(buffer / 4, buffer / 4 + 4);
+      return { left, bottom, right, top };
+    });
+  }
+
+  private fitsLine(page: number, line: TextGroup, value: string): boolean {
+    if (!value || value === line.text) return true;
+    return this.withBuffer(24, matrix => {
+      const original = this.api.FPDFPage_GetObject(page, line.first.index);
+      if (!this.api.FPDFTextObj_GetFontSize(original, matrix)) throw new PdfError('font');
+      const size = numberAt(this.api.pdfium.HEAPF32, matrix);
+      const scratch = this.api.FPDFPageObj_CreateTextObj(this.document, line.first.fontHandle, size);
+      if (!scratch) throw new PdfError('font');
+      try {
+        if (!this.api.FPDFPageObj_GetMatrix(original, matrix) || !this.api.FPDFPageObj_SetMatrix(scratch, matrix)) {
+          throw new PdfError('fidelity');
+        }
+        this.setText(scratch, value);
+        return fits(line.bounds, this.objectBounds(scratch));
+      } finally {
+        this.api.FPDFPageObj_Destroy(scratch);
+      }
+    });
+  }
+
+  private layoutBlock(page: number, block: TextBlock, replacement: string): LineEdit[] {
+    let values = replacement.split('\n');
+    if (values.length > block.lines.length) throw new PdfError('overflow');
+    const editsForValues = () => block.lines.flatMap((line, index) => planLineEdits(line, values[index] ?? ''));
+    const edits = editsForValues();
+    if (edits.some(edit => !this.fitsLine(page, edit.line, edit.text))) {
+      const sameStyle = block.lines.every(line => line.runs.length === 1 &&
+        sameTextStyle(block.lines[0]!.first, line.first));
+      if (block.lines.length < 2 || !sameStyle || values.some(value => !value)) throw new PdfError('overflow');
+      const words = values.join(' ').split(' ');
+      values = [];
+      let start = 0;
+      for (const line of block.lines) {
+        if (start === words.length) break;
+        let low = start + 1;
+        let high = words.length;
+        while (low <= high) {
+          const middle = Math.floor((low + high) / 2);
+          if (this.fitsLine(page, line, words.slice(start, middle).join(' '))) low = middle + 1;
+          else high = middle - 1;
+        }
+        if (high === start) throw new PdfError('overflow');
+        values.push(words.slice(start, high).join(' '));
+        start = high;
+      }
+      if (start !== words.length) throw new PdfError('overflow');
+      return editsForValues();
+    }
+    return edits;
+  }
+
   private readTextObjects(page: number): TextObject[] {
     const textPage = this.api.FPDFText_LoadPage(page);
     if (!textPage) return [];
     try {
       const objects: TextObject[] = [];
       const count = this.api.FPDFPage_CountObjects(page);
+      const paragraphs = this.readParagraphTags(page);
       let ordinal = 0;
       this.withBuffer(24, measurements => {
         for (let index = 0; index < count; index++) {
@@ -266,17 +355,63 @@ export class PdfDocument {
           const editable = !rtl && !graphic && Boolean(font) && a > 0 && d > 0 && Math.abs(b) < precision &&
             Math.abs(c) < precision && right > left && top > bottom && renderMode === 0;
           if (renderMode === 3) continue; // Invisible OCR layer.
+          const mark = this.api.FPDFPageObj_GetMarkedContentID(object);
           objects.push({
             index, ordinal: textOrdinal, text, font, family,
             fontSize: rawSize * Math.hypot(c, d), fontWeight, italic, color,
             embedded: this.api.FPDFFont_GetIsEmbedded(fontHandle) === 1,
-            fontHandle, bounds: { left, bottom, right, top }, matrix: { a, b, c, d, x, y }, rtl, editable,
+            fontHandle, paragraph: mark < 0 ? undefined : paragraphs.get(mark) ?? -mark - 2,
+            bounds: { left, bottom, right, top }, matrix: { a, b, c, d, x, y }, rtl, editable,
           });
         }
       });
       return objects;
     } finally {
       this.api.FPDFText_ClosePage(textPage);
+    }
+  }
+
+  private readParagraphTags(page: number): Map<number, number> {
+    const tags = new Map<number, number>();
+    const tree = this.api.FPDF_StructTree_GetForPage(page);
+    if (!tree) return tags;
+    try {
+      const stack: { element: number; paragraph: number }[] = [];
+      const roots = this.api.FPDF_StructTree_CountChildren(tree);
+      for (let index = 0; index < roots; index++) {
+        stack.push({ element: this.api.FPDF_StructTree_GetChildAtIndex(tree, index), paragraph: 0 });
+      }
+      const seen = new Set<number>();
+      this.withBuffer(8, buffer => {
+        for (let item = stack.pop(); item; item = stack.pop()) {
+          const { element } = item;
+          if (!element || seen.has(element)) continue;
+          seen.add(element);
+          // `P` and its terminator use four bytes in the UTF-16 structure tag.
+          const isParagraph = this.api.FPDF_StructElement_GetType(element, buffer, 8) === 4 &&
+            this.api.pdfium.UTF16ToString(buffer, 4) === 'P';
+          const paragraph = isParagraph ? element : item.paragraph;
+          if (paragraph) {
+            const marks = this.api.FPDF_StructElement_GetMarkedContentIdCount(element);
+            for (let index = 0; index < marks; index++) {
+              const mark = this.api.FPDF_StructElement_GetMarkedContentIdAtIndex(element, index);
+              if (mark >= 0) tags.set(mark, paragraph);
+            }
+          }
+          const children = this.api.FPDF_StructElement_CountChildren(element);
+          for (let index = 0; index < children; index++) {
+            const child = this.api.FPDF_StructElement_GetChildAtIndex(element, index);
+            if (child) stack.push({ element: child, paragraph });
+            else if (paragraph) {
+              const mark = this.api.FPDF_StructElement_GetChildMarkedContentID(element, index);
+              if (mark >= 0) tags.set(mark, paragraph);
+            }
+          }
+        }
+      });
+      return tags;
+    } finally {
+      this.api.FPDF_StructTree_Close(tree);
     }
   }
 
@@ -355,14 +490,119 @@ function groupTextObjects(objects: TextObject[]): TextGroup[] {
   return groups;
 }
 
+function groupTextBlocks(objects: TextObject[]): TextBlock[] {
+  const blocks: TextBlock[] = [];
+  for (const line of groupStyledLines(groupTextObjects(objects))) {
+    const block = blocks.at(-1);
+    if (!block || !continuesParagraph(block, line)) {
+      blocks.push({ lines: [line], text: line.text, bounds: { ...line.bounds } });
+      continue;
+    }
+    block.lines.push(line);
+    block.text += '\n' + line.text;
+    block.bounds.left = Math.min(block.bounds.left, line.bounds.left);
+    block.bounds.right = Math.max(block.bounds.right, line.bounds.right);
+    block.bounds.bottom = Math.min(block.bounds.bottom, line.bounds.bottom);
+    block.bounds.top = Math.max(block.bounds.top, line.bounds.top);
+  }
+  return blocks;
+}
+
+function groupStyledLines(groups: TextGroup[]): TextLine[] {
+  const lines: TextLine[] = [];
+  for (const group of groups) {
+    const line = lines.at(-1);
+    const from = line?.last;
+    const to = group.first;
+    const size = Math.min(from?.fontSize ?? to.fontSize, to.fontSize);
+    const gap = group.bounds.left - (line?.bounds.right ?? group.bounds.left);
+    if (!line || !from?.editable || !to.editable || !from.paragraph || from.paragraph < 0 ||
+        from.paragraph !== to.paragraph || to.index - from.index !== to.ordinal - from.ordinal ||
+        Math.abs(from.matrix.y - to.matrix.y) > size * 0.16 || to.matrix.x <= from.matrix.x ||
+        gap < -size * 0.3 || gap > size * 0.65) {
+      lines.push({ ...group, bounds: { ...group.bounds }, runs: [{ group, start: 0, end: group.text.length }] });
+      continue;
+    }
+    const previous = line.runs.at(-1)!.group;
+    if (gap > size * 0.15 || /\s$/u.test(previous.last.text) || /^\s/u.test(to.text)) line.text += ' ';
+    const start = line.text.length;
+    line.text += group.text;
+    line.runs.push({ group, start, end: line.text.length });
+    line.last = group.last;
+    line.bounds.right = Math.max(line.bounds.right, group.bounds.right);
+    line.bounds.top = Math.max(line.bounds.top, group.bounds.top);
+    line.bounds.bottom = Math.min(line.bounds.bottom, group.bounds.bottom);
+  }
+  return lines;
+}
+
+function planLineEdits(line: TextLine, text: string): LineEdit[] {
+  if (text === line.text) return [];
+  if (line.runs.length === 1 || !text) {
+    return line.runs.map(({ group }) => ({ line: group, text, area: group.bounds }));
+  }
+
+  let start = 0;
+  while (start < line.text.length && line.text[start] === text[start]) start++;
+  let end = line.text.length;
+  let replacementEnd = text.length;
+  while (end > start && replacementEnd > start && line.text[end - 1] === text[replacementEnd - 1]) {
+    end--;
+    replacementEnd--;
+  }
+  const containing = line.runs.find(run => start >= run.start && end <= run.end);
+  if (containing) {
+    const { group } = containing;
+    const value = text.slice(containing.start, containing.end + text.length - line.text.length).trim();
+    return [{ line: group, text: value, area: group.bounds }];
+  }
+
+  // Preserve exact style boundaries when an edit spans several formatted runs.
+  if (text.length !== line.text.length) throw new PdfError('formatting');
+  let offset = 0;
+  return line.runs.flatMap(run => {
+    if (line.text.slice(offset, run.start) !== text.slice(offset, run.start)) throw new PdfError('formatting');
+    offset = run.end;
+    const value = text.slice(run.start, run.end).trim();
+    return value === run.group.text ? [] : [{ line: run.group, text: value, area: run.group.bounds }];
+  });
+}
+
+function continuesParagraph(block: TextBlock, line: TextLine): boolean {
+  const previous = block.lines.at(-1)!;
+  const from = previous.first;
+  const to = line.first;
+  const structured = (to.paragraph ?? 0) > 0;
+  if (!from.editable || !to.editable || (!structured && !sameTextStyle(from, to)) ||
+      from.paragraph !== to.paragraph ||
+      to.index - previous.last.index !== to.ordinal - previous.last.ordinal) return false;
+
+  const size = Math.max(from.fontSize, to.fontSize);
+  const baselineGap = from.matrix.y - to.matrix.y;
+  if (baselineGap < size * 0.9 || baselineGap > size * 2.1) return false;
+  const tagged = to.paragraph !== undefined;
+  if (Math.abs(from.matrix.x - to.matrix.x) > size * (tagged ? 1.5 : 0.55)) return false;
+  if (block.lines[1]) {
+    const firstGap = block.lines[0]!.first.matrix.y - block.lines[1].first.matrix.y;
+    if (Math.abs(firstGap - baselineGap) > size * 0.24) return false;
+  }
+  // A short, untagged line often marks a paragraph ending or a separate label.
+  return tagged || previous.bounds.right - previous.bounds.left >= (block.bounds.right - block.bounds.left) * 0.72 &&
+    previous.bounds.right - previous.bounds.left >= (line.bounds.right - line.bounds.left) * 0.62;
+}
+
+function sameTextStyle(previous: TextObject, next: TextObject): boolean {
+  return previous.editable && next.editable && previous.fontHandle === next.fontHandle &&
+    previous.color === next.color && Math.abs(previous.fontSize - next.fontSize) <= precision &&
+    Math.abs(previous.matrix.a - next.matrix.a) <= Math.max(0.002, next.matrix.a * 0.02);
+}
+
 function continuesText(previous: TextObject, next: TextObject): boolean {
-  if (!previous.editable || !next.editable || previous.fontHandle !== next.fontHandle ||
-      previous.color !== next.color || Math.abs(previous.fontSize - next.fontSize) > precision) return false;
+  if (!sameTextStyle(previous, next) || previous.paragraph !== next.paragraph) return false;
   const between = next.index - previous.index;
   const gap = next.bounds.left - previous.bounds.right;
   return between === next.ordinal - previous.ordinal && next.matrix.x > previous.matrix.x &&
     Math.abs(previous.matrix.y - next.matrix.y) <= Math.max(0.5, next.fontSize * 0.13) &&
-    Math.abs(previous.matrix.a - next.matrix.a) <= Math.max(0.002, next.matrix.a * 0.02) &&
     gap >= -next.fontSize * 0.3 && gap <= next.fontSize * 0.62;
 }
 
@@ -391,7 +631,7 @@ function expandRect(rect: PageRect, padding: number): PageRect {
 function hasIsolatedPixelChange(
   before: Omit<PagePreview, 'targets'>,
   after: Omit<PagePreview, 'targets'>,
-  area: PageRect,
+  areas: PageRect[],
 ): boolean {
   if (before.width !== after.width || before.height !== after.height) return false;
   const beforePixels = new Uint32Array(before.pixels.buffer);
@@ -401,7 +641,9 @@ function hasIsolatedPixelChange(
     if (beforePixels[i] === afterPixels[i]) continue;
     const y = Math.floor(i / before.width);
     const x = i % before.width;
-    if (x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height) return false;
+    if (!areas.some(area => x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height)) {
+      return false;
+    }
     changedInside = true;
   }
   return changedInside;

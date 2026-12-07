@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
+import type { ChangeEvent, CSSProperties, FocusEvent, KeyboardEvent, PointerEvent } from 'react';
 import type { PagePreview, PdfIssue, TextTarget } from './pdf-engine';
 import type { PdfRequest, PdfResponse } from './pdf-worker';
 
@@ -15,8 +15,9 @@ const messages: Record<Issue, string> = {
   signed: 'الملف موقّع رقميًا، والتعديل عليه متوقف.',
   protected: 'الملف محمي، والتعديل عليه متوقف.',
   'unsupported-text': 'تركيب النص ده محتاج طريقة تحرير مختلفة.',
-  'unsupported-input': 'اكتب نصًا في سطر واحد. تحرير الحروف العربية لسه قيد الاختبار.',
+  'unsupported-input': 'اكتب نصًا مدعومًا يناسب العنصر. تحرير الحروف العربية لسه قيد الاختبار.',
   font: 'الخط الأصلي ما قدرش يرسم كل الحروف الجديدة. جرّب كتابة مختلفة.',
+  formatting: 'التعديل ده بيعدّي بين أكتر من تنسيق. عدّل كل جزء من النص لوحده عشان تحافظ على الخطوط الأصلية.',
   overflow: 'النص الجديد مش هيساع في مكانه بنفس الحجم. جرّب نصًا أقصر.',
   fidelity: 'الحفظ كان هيغيّر أجزاء تانية في الصفحة، فالتعديل ما اتطبّقش.',
   save: 'المتصفح ما قدرش يحفظ النسخة المعدّلة.',
@@ -37,7 +38,7 @@ export function App() {
   const worker = useRef<Worker>(null);
   const busyRef = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const inlineInput = useRef<HTMLInputElement>(null);
+  const inlineInput = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
   const pageElement = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
 
@@ -146,9 +147,9 @@ export function App() {
     void run(async () => { await commit(); });
   }
 
-  function handleKey(event: KeyboardEvent<HTMLInputElement>) {
+  function handleKey(event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) {
     if (event.nativeEvent.isComposing) return;
-    if (event.key === 'Enter') {
+    if (event.key === 'Enter' && (target?.lineCount === 1 || event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       leaveText();
     } else if (event.key === 'Escape') {
@@ -280,31 +281,48 @@ export function App() {
                 aria-label={'معاينة صفحة ' + arabicNumber.format(view.pageIndex + 1)} />
               {!restriction && visibleTargets.map(item => {
                 const style = position(item, page);
+                const label = (item.lineCount > 1 ? 'تعديل الفقرة: ' : 'تعديل النص: ') + item.text.replace(/\n/gu, ' ');
                 if (item.index === target?.index && draft) {
-                  return (
-                    <input key={item.index} ref={inlineInput} className="inline-editor" dir="ltr"
-                      aria-label={'تعديل النص: ' + item.text} aria-invalid={Boolean(error)}
-                      aria-describedby={error ? 'editor-status' : undefined} spellCheck={false} enterKeyHint="done"
-                      style={{
-                        ...style,
-                        fontSize: (item.fontSize * (displayWidth || 650) / page.pointsWide) + 'px',
-                        fontFamily: (editorFont ? JSON.stringify(editorFont) + ', ' : '') + '"Segoe UI", sans-serif',
-                        fontWeight: Math.max(400, item.fontWeight),
-                        fontStyle: item.italic ? 'italic' : 'normal',
-                        color: item.color,
-                      }}
-                      value={draft.value} readOnly={busy}
-                      onChange={event => { setDraft({ target: item, value: event.target.value }); setError(''); }}
-                      onKeyDown={handleKey}
-                      onBlur={event => {
-                        if ((event.relatedTarget as HTMLElement | null)?.closest('[data-editor-action]')) return;
-                        leaveText();
-                      }} />
-                  );
+                  const scale = (displayWidth || 650) / page.pointsWide;
+                  const multiline = item.lineCount > 1;
+                  const editorStyle: CSSProperties = {
+                    ...style,
+                    fontSize: item.fontSize * scale,
+                    lineHeight: multiline ? item.lineHeight * scale + 'px' : undefined,
+                    height: multiline ? Math.max(item.rect.height / page.width * (displayWidth || 650),
+                      item.lineCount * item.lineHeight * scale) : style.height,
+                    fontFamily: (editorFont ? JSON.stringify(editorFont) + ', ' : '') + '"Segoe UI", sans-serif',
+                    fontWeight: Math.max(400, item.fontWeight),
+                    fontStyle: item.italic ? 'italic' : 'normal',
+                    color: item.color,
+                  };
+                  const editorProps = {
+                    ref: (element: HTMLInputElement | HTMLTextAreaElement | null) => { inlineInput.current = element; },
+                    dir: 'ltr',
+                    'aria-label': label,
+                    'aria-invalid': Boolean(error),
+                    'aria-describedby': error ? 'editor-status' : undefined,
+                    spellCheck: false,
+                    style: editorStyle,
+                    value: draft.value,
+                    readOnly: busy,
+                    onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+                      setDraft({ target: item, value: event.target.value });
+                      setError('');
+                    },
+                    onKeyDown: handleKey,
+                    onBlur: (event: FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+                      if ((event.relatedTarget as HTMLElement | null)?.closest('[data-editor-action]')) return;
+                      leaveText();
+                    },
+                  };
+                  return multiline
+                    ? <textarea key={item.index} className="inline-editor inline-paragraph" {...editorProps} />
+                    : <input key={item.index} className="inline-editor" enterKeyHint="done" {...editorProps} />;
                 }
                 return (
                   <button key={item.index} type="button" className="text-target" style={style}
-                    data-editor-action aria-label={'تعديل النص: ' + item.text}
+                    data-editor-action aria-label={label}
                     onPointerDown={keepEditingUntilClick} onClick={() => selectText(item)} />
                 );
               })}

@@ -9,6 +9,7 @@ type ClassicPdf = {
 };
 type PageRef = { page: number; contents: number; generation: number };
 type ContentStream = { offset: number; length: number; lengthOffset: number; lengthDigits: number; compressed: boolean; ascii85: boolean };
+export type TextReplacement = { firstOrdinal: number; lastOrdinal: number; clear: boolean };
 
 const decoder = new TextDecoder('iso-8859-1');
 const encoder = new TextEncoder();
@@ -18,8 +19,7 @@ const encoder = new TextEncoder();
 export async function preserveOriginalContent(
   originalBytes: Uint8Array<ArrayBuffer>,
   generatedBytes: Uint8Array<ArrayBuffer>,
-  firstOrdinal: number,
-  lastOrdinal: number,
+  replacements: TextReplacement[],
 ): Promise<Uint8Array<ArrayBuffer> | undefined> {
   const original = parseClassicPdf(originalBytes);
   const generated = parseClassicPdf(generatedBytes);
@@ -29,6 +29,7 @@ export async function preserveOriginalContent(
   if (originalPages.length !== generatedPages.length) return;
 
   const changes = [];
+  const anchors = new Set(replacements.map(edit => edit.firstOrdinal));
   for (const page of originalPages) {
     const candidate = generatedPages.find(item => item.page === page.page);
     if (!candidate || candidate.contents === page.contents) continue;
@@ -41,23 +42,24 @@ export async function preserveOriginalContent(
     const oldRuns = textRuns(before);
     const newRuns = textRuns(after);
     if (!oldRuns.length || oldRuns.length !== newRuns.length) return;
-    for (let index = 0; index < oldRuns.length; index++) {
-      const oldRun = oldRuns[index]!;
-      const newRun = newRuns[index]!;
-      if (oldRun.value === newRun.value) continue;
-      if (index !== firstOrdinal || lastOrdinal >= oldRuns.length) return;
-      changes.push({ source, before, oldRuns, newRun });
-    }
+    if (oldRuns.some((run, index) => run.value !== newRuns[index]!.value && !anchors.has(index))) return;
+    changes.push({ source, before, oldRuns, newRuns });
   }
 
   if (changes.length !== 1) return;
-  const { source, before, oldRuns, newRun } = changes[0]!;
+  const { source, before, oldRuns, newRuns } = changes[0]!;
   const parts: Uint8Array<ArrayBuffer>[] = [];
   let cursor = 0;
-  for (let index = firstOrdinal; index <= lastOrdinal; index++) {
-    const run = oldRuns[index]!;
-    parts.push(before.subarray(cursor, run.offset), encoder.encode(index === firstOrdinal ? '<' + newRun.value + '>' : '<>'));
-    cursor = run.offset + run.length;
+  for (const edit of replacements) {
+    const newRun = newRuns[edit.firstOrdinal];
+    if (!newRun || edit.lastOrdinal >= oldRuns.length) return;
+    for (let index = edit.firstOrdinal; index <= edit.lastOrdinal; index++) {
+      const run = oldRuns[index]!;
+      if (run.offset < cursor) return;
+      const glyphs = index === edit.firstOrdinal && !edit.clear ? newRun.value : '';
+      parts.push(before.subarray(cursor, run.offset), encoder.encode('<' + glyphs + '>'));
+      cursor = run.offset + run.length;
+    }
   }
   parts.push(before.subarray(cursor));
   const patched = joinBytes(parts);
